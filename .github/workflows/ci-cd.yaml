@@ -1,0 +1,124 @@
+name: Build, SonarQube & Deploy (GKE / Cloud Run)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      deploy_target:
+        description: 'Where to deploy'
+        required: true
+        default: 'gke'
+        type: choice
+        options:
+          - gke
+          - cloudrun
+          - both
+
+env:
+  GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+  GCP_REGION: europe-west1
+  GAR_REPO: repair-repo
+  GKE_CLUSTER: repair-lab-cluster
+  GKE_ZONE: europe-west1-b
+
+jobs:
+  build-test-sonar:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [ order-service, repair-service ]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Full git history required for SonarQube blame/analysis
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: gradle
+
+      - name: Build, Test & SonarQube Analysis
+        working-directory: ${{ matrix.service }}
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        run: |
+          chmod +x gradlew
+          ./gradlew test jacocoTestReport sonar \
+            -Dsonar.qualitygate.wait=true \
+            --no-daemon
+
+  package-and-deploy:
+    needs: build-test-sonar
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Needed for keyless GCP Workload Identity Federation
+
+    strategy:
+      matrix:
+        service: [ order-service, repair-service ]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SA_EMAIL }}
+
+      - name: Set up Cloud SDK & Docker Auth
+        uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+
+      - run: gcloud auth configure-docker europe-west1-docker.pkg.dev --quiet
+
+      - name: Build & Push Docker Image
+        working-directory: ${{ matrix.service }}
+        run: |
+          IMAGE="europe-west1-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/repair-repo/${{ matrix.service }}:${{ github.sha }}"
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+
+      - name: Get GKE Credentials
+        if: ${{ inputs.deploy_target == 'gke' || inputs.deploy_target == 'both' || inputs.deploy_target == '' }}
+        uses: google-github-actions/get-gke-credentials@v3
+        with:
+          cluster_name: repair-lab-cluster
+          location: europe-west1-b
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Deploy to GKE via Helm
+        if: ${{ inputs.deploy_target == 'gke' || inputs.deploy_target == 'both' || inputs.deploy_target == '' }}
+        run: |
+          helm upgrade --install ${{ matrix.service }} ./helm/microservice \
+            --namespace repair-lab --create-namespace \
+            --set serviceName=${{ matrix.service }} \
+            --set image.repository=europe-west1-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/repair-repo/${{ matrix.service }} \
+            --set image.tag=${{ github.sha }}
+
+      - name: Deploy to Cloud Run
+        if: ${{ inputs.deploy_target == 'cloudrun' || inputs.deploy_target == 'both' }}
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ matrix.service }}" == "repair-service" ]; then
+            # Keep CPU alive for background Kafka consumer on Cloud Run
+            EXTRA_FLAGS="--no-cpu-throttling --min-instances=1"
+          fi
+          gcloud run deploy ${{ matrix.service }} \
+            --image=${{ env.GCP_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT_ID }}/${{ env.GAR_REPO }}/${{ matrix.service }}:${{ github.sha }} \
+            --region=${{ env.GCP_REGION }} \
+            --platform=managed \
+            --allow-unauthenticated \
+            --memory=1Gi \
+            --cpu=1 \
+            --set-env-vars="SERVICE_NAME=${{ matrix.service }},KAFKA_BOOTSTRAP_SERVERS=${{ secrets.KAFKA_BOOTSTRAP_SERVERS }}" \
+            $EXTRA_FLAGS

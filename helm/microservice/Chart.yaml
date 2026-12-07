@@ -1,0 +1,5 @@
+apiVersion: v2
+name: spring-microservice
+description: Helm chart for Spring Boot 4.1 microservices on GKE
+version: 0.1.0
+appVersion: "1.0.0"
